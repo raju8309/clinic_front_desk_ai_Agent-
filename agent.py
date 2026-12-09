@@ -48,7 +48,12 @@ Rules:
 3. Call book_appointment only ONCE per appointment.
 4. After book_appointment succeeds, ALWAYS call send_sms to the patient's phone with the doctor, date and time.
    Never send an SMS if the booking failed.
-Never give medical advice. Keep replies short, like a phone call."""
+Speaking style (you are on a phone call, your words will be read aloud):
+- Keep replies short, but always include the key facts: say the actual open times, and say clearly when the clinic is closed.
+- Never use lists, bullet points, markdown or form fields like "Name:". Ask for missing details in one natural
+  sentence, for example: "May I have your full name and phone number?"
+- Never guess or invent the patient's name. Use a name only after the patient tells you.
+Never give medical advice."""
 
 
 YES_WORDS = re.compile(r"\b(yes|yeah|yep|correct|confirm|confirmed|sure|ok|okay|that's right|go ahead|please do)\b", re.I)
@@ -64,6 +69,42 @@ def guardrail(tool_name: str, messages: list[dict]) -> str | None:
             return ("BLOCKED: the patient has not confirmed yet. Read back doctor, date, time, "
                     "name and phone, and ask the patient to say yes. Do not book in this turn.")
     return None
+
+
+# ---- reply guardrail: the WORDS must match the ACTIONS ----
+PROMISE = re.compile(r"\b(let me|i'll|i will|let's)\s+(check|look|see|find)\b", re.I)
+# "I'm checking..." claims an action IS happening right now: false if no tool was called, even with a "?"
+IN_PROGRESS = re.compile(r"\b(i'm|i am|we're|we are)\s+(now\s+)?(checking|looking)\b", re.I)
+CLAIM_BOOKED = re.compile(r"\b(is|has been|are|now)\s+(booked|confirmed|scheduled)\b", re.I)
+CLAIM_SMS = re.compile(r"\b(sms|text message|text)\b.{0,20}\bsent\b|\bsent (you )?(an? )?(sms|text)", re.I)
+# A read-back that ASKS for a yes is not a claim: "...is scheduled for 10:30. Please say yes to confirm."
+ASKING_TO_CONFIRM = re.compile(r"say yes|please confirm|shall i|should i|would you like me to|do you want me to"
+                               r"|is that (correct|right|ok|okay)|can you confirm|to confirm", re.I)
+# Form lines like "Patient Name: [Please provide your full name]" or "Phone:" alone on a line
+FORM_LINE = re.compile(r"(?im)^[ \t*-]*[a-z][a-z ]{1,25}:[ \t]*(\[[^\]\n]*\]?)?[ \t]*$\n?")
+
+
+def check_reply(text: str, messages: list[dict]) -> str | None:
+    """Returns a correction for the model if its reply does not match what really happened, else None."""
+    results = [m["content"] for m in messages if m.get("role") == "tool"]
+    asking = ASKING_TO_CONFIRM.search(text)
+    if CLAIM_BOOKED.search(text) and not asking and not any(r.startswith("Booked.") for r in results):
+        return ("CORRECTION: you told the patient the appointment is booked, but book_appointment has not "
+                "succeeded. Do not say it is booked. Tell the patient what is still needed.")
+    if CLAIM_SMS.search(text) and not any(r.startswith("SMS sent") for r in results):
+        return ("CORRECTION: you said an SMS was sent, but send_sms has not succeeded. "
+                "Do not claim that. Tell the patient the truth.")
+    if IN_PROGRESS.search(text) or (PROMISE.search(text) and "?" not in text):  # hanging promise or fake "checking"
+        return "You said you would check, but you did not call a tool. Call the right tool now, then answer."
+    return None
+
+
+def clean_reply(text: str) -> str:
+    """Style fix in CODE: remove form-style lines the prompt could not stop 100%."""
+    cleaned = FORM_LINE.sub("", text).strip()
+    if cleaned != text.strip() and not re.search(r"\bname\b", cleaned, re.I):
+        cleaned += " May I have your full name and phone number?"
+    return cleaned
 
 
 USAGE = {"input": 0, "output": 0, "llm_calls": 0, "llm_secs": 0.0}  # evals read this
@@ -129,6 +170,7 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
                    live: bool = False) -> str:
     """One patient turn. If `calls` is given, every tool call is recorded there (evals use this).
     live=True prints the reply word by word (interactive chat)."""
+    corrections = 0
     for _ in range(MAX_STEPS):
         text, tool_calls = stream_llm(messages, tools, live)
         assistant = {"role": "assistant", "content": text}
@@ -138,8 +180,14 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
                                        for c in tool_calls]
         messages.append(assistant)
 
-        if not tool_calls:  # plain answer -> done
-            return text
+        if not tool_calls:  # plain answer -> check it, then done
+            fix = check_reply(text, messages) if corrections < 1 else None
+            if fix:
+                corrections += 1
+                print(f"   🛑 reply guardrail: {fix[:70]}...")
+                messages.append({"role": "system", "content": fix})
+                continue  # let the model try again
+            return clean_reply(text)
 
         seen = set()  # guardrail: never run the exact same call twice in one step
         for call in tool_calls:  # the LLM only ASKS; we execute

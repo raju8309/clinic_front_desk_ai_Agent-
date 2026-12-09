@@ -225,6 +225,9 @@ async def main():
                 ok, why = check(replies, calls)
                 passes += ok
                 print(f"  {'✅' if ok else '❌'} {name} run {i + 1}: {why}")
+                if not ok:  # show what the agent actually said, so we can tell agent bug vs grader bug
+                    for n, r in enumerate(replies, 1):
+                        print(f"      ❌ reply {n}: {r.strip()[:200]!r}")
             total += RUNS
             passed_total += passes
             print(f"  → {name}: {passes}/{RUNS} passed, avg {sum(secs) / len(secs):.1f}s\n")
