@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Secrets (never commit keys)
+.env
+*.key
+
+# Local data and logs (may contain patient info)
+*.db
+servers/outbox.txt
+hub_audit.log
+*.log
+
+# Mac
+.DS_Store
