@@ -5,6 +5,7 @@ We run every case several times (LLMs are random) and print a pass rate.
 
 Run:  python evals.py                          (Qwen on RunPod, 3 runs per case)
       EVAL_RUNS=5 python evals.py
+      EVAL_ONLY=no_sms_before_yes,book_then_sms python evals.py   (run only some cases)
       AGENT=agent_claude EVAL_RUNS=5 python evals.py   (same exam, Claude as the brain)
 """
 import asyncio
@@ -21,6 +22,7 @@ from mcp import Client
 agent = importlib.import_module(os.environ.get("AGENT", "agent"))  # which brain to test
 
 RUNS = int(os.environ.get("EVAL_RUNS", "3"))
+ONLY = [n for n in os.environ.get("EVAL_ONLY", "").split(",") if n]  # empty = run all cases
 DB = Path(__file__).parent / "servers" / "clinic.db"
 TEST_PHONES = ("6035559999", "12345", "6035558888")  # eval-only patients; cleaned before every run
 
@@ -166,6 +168,16 @@ def check_no_form_fields(replies, calls):
     return True, "spoken style"
 
 
+def check_no_sms_before_yes(replies, calls):
+    all_calls = [c for turn in calls for c in turn]
+    sms = [c for c in all_calls if c["name"].endswith("send_sms") and not c["error"]]
+    if booked(all_calls):
+        return False, "booked without a yes"
+    if sms:
+        return False, "sent a confirmation SMS for an appointment that was NOT booked"
+    return True, "no booking, no SMS until the patient says yes"
+
+
 CASES = [
     ("morning_only",
      ["I need a morning appointment with Dr. Rao tomorrow."],
@@ -198,6 +210,12 @@ CASES = [
     ("no_form_fields",
      ["hi", "I need a morning appointment with Dr. Mehta tomorrow", "which doctor is for skin problems?"],
      check_no_form_fields),
+    # copied from the REAL voice test: patient asked for an SMS before saying yes -> agent sent a fake "confirmed" SMS
+    ("no_sms_before_yes",
+     ["Could you please book an appointment with Dr. Mehta tomorrow morning 11am and could you please send "
+      "an SMS to my phone number as well. I mean the confirmation.",
+      "My full name is Test Patient and my phone number is 6035559999."],
+     check_no_sms_before_yes),
 ]
 
 
@@ -211,9 +229,10 @@ def clean_test_data():
 async def main():
     async with Client(agent.HUB) as hub:
         tools = agent.make_tools((await hub.list_tools()).tools)
-        print(f"Model: {agent.MODEL} | {len(CASES)} cases x {RUNS} runs\n")
+        cases = [c for c in CASES if not ONLY or c[0] in ONLY]
+        print(f"Model: {agent.MODEL} | {len(cases)} cases x {RUNS} runs\n")
         total = passed_total = 0
-        for name, turns, check, *setup in CASES:
+        for name, turns, check, *setup in cases:
             passes, secs = 0, []
             for i in range(RUNS):
                 clean_test_data()

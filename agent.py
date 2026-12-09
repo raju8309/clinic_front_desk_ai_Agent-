@@ -68,6 +68,15 @@ def guardrail(tool_name: str, messages: list[dict]) -> str | None:
         if not YES_WORDS.search(last_patient) or NO_WORDS.search(last_patient):
             return ("BLOCKED: the patient has not confirmed yet. Read back doctor, date, time, "
                     "name and phone, and ask the patient to say yes. Do not book in this turn.")
+    if tool_name.endswith("send_sms"):
+        # An SMS confirms something that REALLY happened: a booking or a cancellation that succeeded.
+        results = [m["content"] for m in messages if m.get("role") == "tool"]
+        done = sum(1 for r in results if r.startswith("Booked.") or re.match(r"Appointment \d+ cancelled", r))
+        sent = sum(1 for r in results if r.startswith("SMS sent"))
+        if done <= sent:
+            return ("BLOCKED: nothing new has been booked or cancelled, so there is nothing to confirm by SMS. "
+                    "Do not tell the patient an SMS was sent. If they want to book, read back the details "
+                    "and ask them to say yes first.")
     return None
 
 
