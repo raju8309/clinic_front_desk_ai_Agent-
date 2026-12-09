@@ -1,0 +1,190 @@
+"""
+agent.py: our OWN AI agent (no Claude Desktop)
+   Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
+                               │
+                               └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
+
+The agent loop:
+  1. Ask the hub for its tools (MCP tools/list)
+  2. Convert them to the LLM's tool format
+  3. Send patient message + tools to the LLM
+  4. If the LLM asks for a tool -> call it through the hub (MCP tools/call),
+     give the result back to the LLM, repeat
+  5. When the LLM answers in plain text -> show it to the patient
+
+Run:
+  export LLM_URL="https://api.runpod.ai/v2/<ENDPOINT_ID>/openai/v1"
+  export LLM_KEY="<RUNPOD_API_KEY>"
+  export LLM_MODEL="qwen/qwen2.5-7b-instruct"   # exact id from: curl $LLM_URL/models
+  python agent.py
+"""
+import asyncio
+import json
+import os
+import re
+import sys
+import time
+from datetime import date, timedelta
+from pathlib import Path
+
+from mcp import Client, StdioServerParameters
+from openai import OpenAI
+
+# ---- which LLM? Change these 3 env vars to switch model (RunPod, another host, ...) ----
+llm = OpenAI(base_url=os.environ["LLM_URL"], api_key=os.environ["LLM_KEY"], timeout=300)  # long timeout: serverless cold start
+MODEL = os.environ.get("LLM_MODEL", "qwen/qwen2.5-7b-instruct")  # must match /models id exactly
+MAX_STEPS = 8  # safety: stop if the model loops forever
+
+HUB = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).parent / "hub.py")])
+
+today = date.today()
+SYSTEM = f"""You are the front-desk assistant of Sri Clinic. Always reply in English.
+Today is {today.isoformat()} ({today:%A}); tomorrow is {(today + timedelta(days=1)).isoformat()}.
+Doctors: 1 = Dr. Srinivas Rao (General Medicine), 2 = Dr. Anjali Mehta (Pediatrics), 3 = Dr. Maria Lopez (Dermatology).
+Morning = before 12:00. Afternoon = 12:00 or later.
+Rules:
+1. Always check open slots before booking. Only offer slots that match what the patient asked for.
+2. Before booking, read back doctor, date, time, name and phone, and wait for the patient to say yes.
+3. Call book_appointment only ONCE per appointment.
+4. After book_appointment succeeds, ALWAYS call send_sms to the patient's phone with the doctor, date and time.
+   Never send an SMS if the booking failed.
+Never give medical advice. Keep replies short, like a phone call."""
+
+
+YES_WORDS = re.compile(r"\b(yes|yeah|yep|correct|confirm|confirmed|sure|ok|okay|that's right|go ahead|please do)\b", re.I)
+NO_WORDS = re.compile(r"\b(no|not|don't|wait|cancel|change)\b", re.I)
+
+
+def guardrail(tool_name: str, messages: list[dict]) -> str | None:
+    """Code rules the LLM cannot skip. Returns a reason to BLOCK the call, or None to allow it."""
+    if tool_name.endswith("book_appointment"):
+        last_patient = next((m["content"] for m in reversed(messages)
+                             if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+        if not YES_WORDS.search(last_patient) or NO_WORDS.search(last_patient):
+            return ("BLOCKED: the patient has not confirmed yet. Read back doctor, date, time, "
+                    "name and phone, and ask the patient to say yes. Do not book in this turn.")
+    return None
+
+
+USAGE = {"input": 0, "output": 0, "llm_calls": 0, "llm_secs": 0.0}  # evals read this
+
+
+def cost_usd() -> float | None:
+    return None  # RunPod bills GPU seconds, not tokens
+
+
+def new_conversation() -> list[dict]:
+    return [{"role": "system", "content": SYSTEM}]
+
+
+def make_tools(mcp_tools) -> list[dict]:
+    return [mcp_to_llm_tool(t) for t in mcp_tools]
+
+
+def mcp_to_llm_tool(t) -> dict:
+    """MCP tool  ->  OpenAI-style tool. Same info, different envelope."""
+    return {"type": "function",
+            "function": {"name": t.name, "description": t.description or "", "parameters": t.input_schema}}
+
+
+def stream_llm(messages: list[dict], tools: list[dict], live: bool) -> tuple[str, list[dict]]:
+    """Call the LLM with stream=True. Text arrives word by word; tool calls arrive in PIECES
+    (name first, then the JSON arguments a few characters at a time), so we glue them back together."""
+    t0 = time.perf_counter()
+    first = None
+    text = ""
+    pieces: dict[int, dict] = {}  # tool call index -> {"id", "name", "arguments"}
+    stream = llm.chat.completions.create(model=MODEL, messages=messages, tools=tools, stream=True,
+                                         stream_options={"include_usage": True})
+    for chunk in stream:
+        if chunk.usage:  # last chunk carries token counts
+            USAGE["input"] += chunk.usage.prompt_tokens
+            USAGE["output"] += chunk.usage.completion_tokens
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if first is None and (delta.content or delta.tool_calls):
+            first = time.perf_counter() - t0
+        if delta.content:
+            text += delta.content
+            if live:
+                print(delta.content, end="", flush=True)  # patient sees words immediately
+        for tc in delta.tool_calls or []:
+            p = pieces.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+            if tc.id:
+                p["id"] = tc.id
+            if tc.function and tc.function.name:
+                p["name"] += tc.function.name
+            if tc.function and tc.function.arguments:
+                p["arguments"] += tc.function.arguments
+    total = time.perf_counter() - t0
+    USAGE["llm_calls"] += 1
+    USAGE["llm_secs"] += total
+    if live:
+        print(f"\n   ⏱  first word {first or total:.2f}s | full {total:.2f}s")
+    return text, [pieces[i] for i in sorted(pieces)]
+
+
+async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: list | None = None,
+                   live: bool = False) -> str:
+    """One patient turn. If `calls` is given, every tool call is recorded there (evals use this).
+    live=True prints the reply word by word (interactive chat)."""
+    for _ in range(MAX_STEPS):
+        text, tool_calls = stream_llm(messages, tools, live)
+        assistant = {"role": "assistant", "content": text}
+        if tool_calls:
+            assistant["tool_calls"] = [{"id": c["id"], "type": "function",
+                                        "function": {"name": c["name"], "arguments": c["arguments"]}}
+                                       for c in tool_calls]
+        messages.append(assistant)
+
+        if not tool_calls:  # plain answer -> done
+            return text
+
+        seen = set()  # guardrail: never run the exact same call twice in one step
+        for call in tool_calls:  # the LLM only ASKS; we execute
+            name = call["name"]
+            key = (name, call["arguments"])
+            try:
+                args = json.loads(call["arguments"] or "{}")
+            except json.JSONDecodeError:
+                args = None
+            is_error = True
+            if args is None:
+                result_text = "ERROR: tool arguments were not valid JSON. Try again."
+            elif key in seen:
+                result_text = "SKIPPED: duplicate of a call you already made in this step. Use its result."
+            elif reason := guardrail(name, messages):
+                result_text = reason
+                print(f"   🛑 {name} blocked by guardrail")
+            else:
+                seen.add(key)
+                print(f"   🔧 {name}({args})")
+                result = await hub.call_tool(name, args)
+                is_error = result.is_error
+                result_text = ("ERROR: " if is_error else "") + " ".join(
+                    c.text for c in result.content if getattr(c, "text", None))
+            print(f"   ↳ {result_text[:120]}")
+            if calls is not None:
+                calls.append({"name": name, "args": args or {}, "error": is_error})
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result_text})
+    return "(stopped: too many tool steps)"
+
+
+async def main():
+    async with Client(HUB) as hub:
+        tools = make_tools((await hub.list_tools()).tools)
+        print(f"Connected to clinic-hub: {len(tools)} tools. Model: {MODEL}. Type 'quit' to exit.\n")
+        messages = new_conversation()
+        while True:
+            user = input("Patient: ").strip()
+            if user.lower() in {"quit", "exit"}:
+                break
+            messages.append({"role": "user", "content": user})
+            print("Agent: ", end="", flush=True)
+            await run_turn(hub, tools, messages, live=True)
+            print()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
