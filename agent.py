@@ -1,5 +1,5 @@
 """
-agent.py v5 (auto SMS + forced tools): our OWN AI agent (no Claude Desktop)
+agent.py v6 (auto SMS + forced tools + stop blocked loops): our OWN AI agent (no Claude Desktop)
    Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
                                │
                                └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
@@ -216,6 +216,7 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
     """One patient turn. If `calls` is given, every tool call is recorded there (evals use this).
     live=True prints the reply word by word (interactive chat)."""
     corrections = 0
+    blocked = 0  # how many tool calls the guardrail blocked in THIS turn
     forced = None  # set when words were not enough and we must FORCE an action
     for _ in range(MAX_STEPS):
         try:
@@ -265,6 +266,7 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
                 result_text = "SKIPPED: duplicate of a call you already made in this step. Use its result."
             elif reason := guardrail(name, messages):
                 result_text = reason
+                blocked += 1
                 print(f"   🛑 {name} blocked by guardrail")
             else:
                 seen.add(key)
@@ -279,6 +281,12 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result_text})
             if name.endswith("book_appointment") and result_text.startswith("Booked."):
                 await auto_sms(hub, tools, messages, args, calls)
+        if blocked >= 2:  # the model keeps retrying blocked calls: stop the loop, make it TALK instead
+            print("   🛑 loop guard: tools blocked twice, forcing a spoken reply")
+            messages.append({"role": "system", "content": "STOP calling tools. Your tool calls were blocked. "
+                             "Reply to the patient in words now and ask for what is missing (for example their yes)."})
+            forced = "none"  # tool_choice="none": the model may only write text
+            blocked = 0
     return "(stopped: too many tool steps)"
 
 
