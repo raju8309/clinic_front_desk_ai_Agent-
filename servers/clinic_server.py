@@ -1,6 +1,6 @@
-"""clinic server: appointments (find slots, book, cancel) stored in SQLite."""
+"""clinic_server.py v3 (no past bookings): appointments (find slots, book, cancel) stored in SQLite."""
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -35,9 +35,13 @@ def find_open_slots(doctor_id: int, day: str, part_of_day: str = "any") -> list[
         part_of_day: "morning" (before 12:00), "afternoon" (12:00 or later) or "any".
             Use the part of day the patient asked for.
     """
-    if date.fromisoformat(day).weekday() >= 5:
+    d, today = date.fromisoformat(day), date.today()
+    if d < today:  # a date in the past can never be booked
+        raise ToolError(f"{day} is in the past. Today is {today.isoformat()}. Ask the patient which "
+                        "upcoming day they want (for example tomorrow).")
+    if d.weekday() >= 5:
         raise ToolError(f"The clinic is closed on weekends. {day} is a "
-                        f"{date.fromisoformat(day):%A}. Tell the patient and offer a weekday.")
+                        f"{d:%A}. Tell the patient and offer a weekday.")
     with db() as conn:
         rows = conn.execute(
             "SELECT time FROM appointments WHERE doctor_id=? AND day=? AND status='booked'",
@@ -45,6 +49,12 @@ def find_open_slots(doctor_id: int, day: str, part_of_day: str = "any") -> list[
         ).fetchall()
     taken = {r["time"] for r in rows}
     free = [t for t in SLOT_TIMES if t not in taken]
+    if d == today:  # today: only times that have not passed yet
+        now = datetime.now().strftime("%H:%M")
+        free = [t for t in free if t > now]
+        if not free:
+            raise ToolError(f"There are no more slots today ({day}); it is already {now}. "
+                            "Offer the patient tomorrow or another weekday.")
     if part_of_day == "morning":
         free = [t for t in free if t < "12:00"]
     elif part_of_day == "afternoon":

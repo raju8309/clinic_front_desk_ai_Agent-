@@ -1,5 +1,5 @@
 """
-agent.py v4 (SAFE_REPLY + forced booking): our OWN AI agent (no Claude Desktop)
+agent.py v5 (auto SMS + forced tools): our OWN AI agent (no Claude Desktop)
    Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
                                │
                                └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
@@ -46,8 +46,8 @@ Rules:
 1. Always check open slots before booking. Only offer slots that match what the patient asked for.
 2. Before booking, read back doctor, date, time, name and phone, and wait for the patient to say yes.
 3. Call book_appointment only ONCE per appointment.
-4. After book_appointment succeeds, ALWAYS call send_sms to the patient's phone with the doctor, date and time.
-   Never send an SMS if the booking failed.
+4. After book_appointment succeeds, the system sends the confirmation SMS automatically.
+   Do not call send_sms for a booking. Just tell the patient the booking is done and a text is on its way.
 Speaking style (you are on a phone call, your words will be read aloud):
 - Keep replies short, but always include the key facts: say the actual open times, and say clearly when the clinic is closed.
 - Never use lists, bullet points, markdown or form fields like "Name:". Ask for missing details in one natural
@@ -78,6 +78,8 @@ def guardrail(tool_name: str, messages: list[dict]) -> str | None:
         results = [m["content"] for m in messages if m.get("role") == "tool"]
         done = sum(1 for r in results if r.startswith("Booked.") or re.match(r"Appointment \d+ cancelled", r))
         sent = sum(1 for r in results if r.startswith("SMS sent"))
+        if done and done <= sent:
+            return "SKIPPED: the confirmation SMS was already sent automatically. Do not send another one."
         if done <= sent:
             return ("BLOCKED: nothing new has been booked or cancelled, so there is nothing to confirm by SMS. "
                     "Do not tell the patient an SMS was sent. If they want to book, read back the details "
@@ -90,7 +92,7 @@ PROMISE = re.compile(r"\b(let me|i'll|i will|let's)\s+(check|look|see|find)\b", 
 # "I'm checking..." claims an action IS happening right now: false if no tool was called, even with a "?"
 IN_PROGRESS = re.compile(r"\b(i'm|i am|we're|we are)\s+(now\s+)?(checking|looking)\b", re.I)
 CLAIM_BOOKED = re.compile(r"\b(is|has been|are|now)\s+(booked|confirmed|scheduled)\b", re.I)
-CLAIM_SMS = re.compile(r"\b(sms|text message|text)\b.{0,20}\bsent\b|\bsent (you )?(an? )?(sms|text)", re.I)
+CLAIM_SMS = re.compile(r"\b(sms|text message|text)\b.{0,60}\bsent\b|\bsent (you )?(an? )?(sms|text)", re.I)
 # A read-back that ASKS for a yes is not a claim: "...is scheduled for 10:30. Please say yes to confirm."
 ASKING_TO_CONFIRM = re.compile(r"say yes|please confirm|shall i|should i|would you like me to|do you want me to"
                                r"|is that (correct|right|ok|okay)|can you confirm|to confirm", re.I)
@@ -105,7 +107,7 @@ def check_reply(text: str, messages: list[dict]) -> str | None:
     if CLAIM_BOOKED.search(text) and not asking and not any(r.startswith("Booked.") for r in results):
         if patient_said_yes(messages):  # the patient already agreed: the fix is an ACTION, not more words
             return ("CORRECTION: the patient already said yes, but you have NOT booked yet. Do not ask again. "
-                    "Call book_appointment now with the doctor, date, time, name and phone, then send_sms.")
+                    "Call book_appointment now with the doctor, date, time, name and phone.")
         return ("CORRECTION: you told the patient the appointment is booked, but book_appointment has not "
                 "succeeded. Do not say it is booked. Tell the patient what is still needed.")
     if CLAIM_SMS.search(text) and not any(r.startswith("SMS sent") for r in results):
@@ -125,13 +127,27 @@ def clean_reply(text: str) -> str:
 
 
 # If the reply is STILL wrong after one correction, the patient hears this instead of a false claim.
-SAFE_REPLY = "Sorry, I made a mistake. Nothing has been booked or sent yet. Shall I book it for you now?"
+SAFE_REPLY = "Sorry, I made a mistake there. Could you please tell me again what you would like me to do?"
+
+DOCTORS = {1: "Dr. Srinivas Rao", 2: "Dr. Anjali Mehta", 3: "Dr. Maria Lopez"}
+
+
+def sms_text(args: dict) -> str:
+    """Confirmation SMS written by CODE from the real booking: same format every time."""
+    day = date.fromisoformat(args["day"])
+    doctor = DOCTORS.get(int(args["doctor_id"]), "your doctor")
+    return (f"Sri Clinic: your appointment with {doctor} is booked for {day:%A, %B} {day.day} "
+            f"at {args['time']}. Reply or call us to change it.")
 
 
 def force_tool(tools: list[dict], ending: str) -> dict:
     """tool_choice that FORCES the model to call this tool next (vLLM fills the arguments)."""
     name = next(t["function"]["name"] for t in tools if t["function"]["name"].endswith(ending))
     return {"type": "function", "function": {"name": name}}
+
+
+def tool_name(tools: list[dict], ending: str) -> str:
+    return next(t["function"]["name"] for t in tools if t["function"]["name"].endswith(ending))
 
 
 USAGE = {"input": 0, "output": 0, "llm_calls": 0, "llm_secs": 0.0}  # evals read this
@@ -156,14 +172,14 @@ def mcp_to_llm_tool(t) -> dict:
 
 
 def stream_llm(messages: list[dict], tools: list[dict], live: bool,
-               tool_choice: dict | None = None) -> tuple[str, list[dict]]:
+               tool_choice: dict | str | None = None) -> tuple[str, list[dict]]:
     """Call the LLM with stream=True. Text arrives word by word; tool calls arrive in PIECES
     (name first, then the JSON arguments a few characters at a time), so we glue them back together."""
     t0 = time.perf_counter()
     first = None
     text = ""
     pieces: dict[int, dict] = {}  # tool call index -> {"id", "name", "arguments"}
-    extra = {"tool_choice": tool_choice} if tool_choice else {}  # forced tool call (see run_turn)
+    extra = {"tool_choice": tool_choice} if tool_choice else {}  # forced tool call: a dict or "required"
     stream = llm.chat.completions.create(model=MODEL, messages=messages, tools=tools, stream=True,
                                          stream_options={"include_usage": True}, **extra)
     for chunk in stream:
@@ -225,6 +241,8 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
                 messages.append({"role": "system", "content": fix})
                 if "already said yes" in fix:  # words did not work before: force the booking call
                     forced = force_tool(tools, "book_appointment")
+                elif "did not call a tool" in fix:  # promised to check: force SOME tool call
+                    forced = "required"
                 continue  # let the model try again
             if fix:  # still wrong after the correction: never tell the patient something false
                 print("   🛑 reply guardrail: still wrong, using SAFE_REPLY")
@@ -250,7 +268,7 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
                 print(f"   🛑 {name} blocked by guardrail")
             else:
                 seen.add(key)
-                print(f"   �� {name}({args})")
+                print(f"   🔧 {name}({args})")
                 result = await hub.call_tool(name, args)
                 is_error = result.is_error
                 result_text = ("ERROR: " if is_error else "") + " ".join(
@@ -259,7 +277,25 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
             if calls is not None:
                 calls.append({"name": name, "args": args or {}, "error": is_error})
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result_text})
+            if name.endswith("book_appointment") and result_text.startswith("Booked."):
+                await auto_sms(hub, tools, messages, args, calls)
     return "(stopped: too many tool steps)"
+
+
+async def auto_sms(hub: Client, tools: list[dict], messages: list[dict], booking: dict, calls: list | None):
+    """A booking ALWAYS gets a confirmation SMS. Code sends it, so the LLM cannot forget it."""
+    name = tool_name(tools, "send_sms")
+    args = {"phone": booking["phone"], "message": sms_text(booking)}
+    result = await hub.call_tool(name, args)
+    text = ("ERROR: " if result.is_error else "") + " ".join(
+        c.text for c in result.content if getattr(c, "text", None))
+    print(f"   📱 auto SMS: {text[:80]}")
+    call_id = f"auto_sms_{len(messages)}"  # looks like a normal tool call, so guardrails and evals see it
+    messages.append({"role": "assistant", "content": "", "tool_calls": [{
+        "id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
+    messages.append({"role": "tool", "tool_call_id": call_id, "content": text})
+    if calls is not None:
+        calls.append({"name": name, "args": args, "error": result.is_error})
 
 
 async def main():
