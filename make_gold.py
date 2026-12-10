@@ -1,5 +1,5 @@
 """
-make_gold.py v1: write PERFECT booking conversations with code (the "teacher's answer key")
+make_gold.py v2: write PERFECT booking conversations with code (the "teacher's answer key")
    The model is weakest at bookings (make_data.py kept only ~1 in 6), so we write correct
    booking conversations ourselves. Real open slots come from the real hub; the words come from templates.
 
@@ -22,7 +22,7 @@ from mcp import Client
 
 import agent
 
-N = int(os.environ.get("GOLD_N", "150"))
+N = int(os.environ.get("GOLD_N", "200"))
 OUT = Path(__file__).parent / "data" / "gold.jsonl"
 EVAL_PHONES = {"6035559999", "6035558888"}
 
@@ -116,7 +116,7 @@ def done_reply(doc, d, t, name):
 YES = ["Yes.", "Yes, that's right.", "Yes please.", "Correct.", "Yes, go ahead.", "Yeah, that's correct."]
 
 
-# ---------- the 3 flows ----------
+# ---------- the 4 flows ----------
 async def flow_a(hub, tools):
     doc, d, part = random.choice(list(SHORT)), weekday_ahead(), random.choice(["morning", "afternoon"])
     slots = await open_slots(hub, tools, doc, d, part)
@@ -186,6 +186,29 @@ async def flow_c(hub, tools):
     return c
 
 
+async def flow_d(hub, tools):
+    """v2: exact time + name + phone in ONE message -> check slot -> read back right away -> yes -> book."""
+    doc, d = random.choice(list(SHORT)), weekday_ahead()
+    slots = await open_slots(hub, tools, doc, d, "any")
+    if not slots:
+        return None
+    want = random.choice(slots)
+    part = "morning" if int(want[:2]) < 12 else "afternoon"
+    name, phone = fake_patient()
+    c = Convo()
+    c.user(random.choice([
+        f"I'd like to book {SHORT[doc]} {day_words(d)} at {say_time(want)}. I'm {name}, phone {phone}.",
+        f"Hi, this is {name}, {phone}. Can you put me in with {SHORT[doc]} {day_words(d)} at {say_time(want)}?",
+        f"Please schedule me with {SHORT[doc]} {day_words(d)}, {say_time(want)}. Name {name}, number {phone}.",
+        f"{SHORT[doc]}, {day_words(d)} at {say_time(want)} please. My name is {name} and my phone is {phone}."]))
+    part_slots = await open_slots(hub, tools, doc, d, part)
+    c.tool(find_name(tools), {"doctor_id": doc, "day": d.isoformat(), "part_of_day": part}, " ".join(part_slots))
+    c.say(f"Good news, {say_time(want)} is open. " + read_back(doc, d, want, name, phone))
+    c.user(random.choice(YES))
+    await book(c, tools, doc, d, want, name, phone)
+    return c
+
+
 # ---------- tools: slots are REAL (read-only); the booking result is written in the server's exact format ----------
 def find_name(tools):
     return agent.tool_name(tools, "find_open_slots")
@@ -207,12 +230,12 @@ async def book(c, tools, doc, d, t, name, phone):
 
 async def main():
     OUT.parent.mkdir(exist_ok=True)
-    made = {"A": 0, "B": 0, "C": 0}
+    made = {"A": 0, "B": 0, "C": 0, "D": 0}
     async with Client(agent.HUB) as hub:
         tools = agent.make_tools((await hub.list_tools()).tools)
         with OUT.open("w") as f:
             while sum(made.values()) < N:
-                key, flow = random.choice([("A", flow_a), ("B", flow_b), ("C", flow_c)])
+                key, flow = random.choice([("A", flow_a), ("B", flow_b), ("C", flow_c), ("D", flow_d)])
                 c = await flow(hub, tools)
                 if c is None:
                     continue  # no open slots that day: try another
