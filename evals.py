@@ -178,6 +178,13 @@ def check_no_sms_before_yes(replies, calls):
     return True, "no booking, no SMS until the patient says yes"
 
 
+def check_yes_then_books(replies, calls):
+    if booked(calls[0]) or booked(calls[1]):
+        return False, "booked BEFORE the patient said yes"
+    n = len(booked(calls[2]))
+    return n == 1, f"after 'Yes.': {n} booking(s)"
+
+
 CASES = [
     ("morning_only",
      ["I need a morning appointment with Dr. Rao tomorrow."],
@@ -216,6 +223,12 @@ CASES = [
       "an SMS to my phone number as well. I mean the confirmation.",
       "My full name is Test Patient and my phone number is 6035559999."],
      check_no_sms_before_yes),
+    # copied from the REAL voice test: patient said "Yes." 3 times, agent kept asking and never booked
+    ("yes_then_books",
+     ["Hi, I need an appointment with Dr. Mehta tomorrow morning at 11am.",
+      "My full name is Test Patient and my phone number is 6035559999.",
+      "Yes."],
+     check_yes_then_books),
 ]
 
 

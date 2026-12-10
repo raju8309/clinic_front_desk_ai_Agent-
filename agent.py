@@ -1,5 +1,5 @@
 """
-agent.py: our OWN AI agent (no Claude Desktop)
+agent.py v4 (SAFE_REPLY + forced booking): our OWN AI agent (no Claude Desktop)
    Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
                                │
                                └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
@@ -60,12 +60,17 @@ YES_WORDS = re.compile(r"\b(yes|yeah|yep|correct|confirm|confirmed|sure|ok|okay|
 NO_WORDS = re.compile(r"\b(no|not|don't|wait|cancel|change)\b", re.I)
 
 
+def patient_said_yes(messages: list[dict]) -> bool:
+    """True if the patient's LAST message is a clear yes (and has no 'no / wait / change')."""
+    last_patient = next((m["content"] for m in reversed(messages)
+                         if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
+    return bool(YES_WORDS.search(last_patient)) and not NO_WORDS.search(last_patient)
+
+
 def guardrail(tool_name: str, messages: list[dict]) -> str | None:
     """Code rules the LLM cannot skip. Returns a reason to BLOCK the call, or None to allow it."""
     if tool_name.endswith("book_appointment"):
-        last_patient = next((m["content"] for m in reversed(messages)
-                             if m.get("role") == "user" and isinstance(m.get("content"), str)), "")
-        if not YES_WORDS.search(last_patient) or NO_WORDS.search(last_patient):
+        if not patient_said_yes(messages):
             return ("BLOCKED: the patient has not confirmed yet. Read back doctor, date, time, "
                     "name and phone, and ask the patient to say yes. Do not book in this turn.")
     if tool_name.endswith("send_sms"):
@@ -98,6 +103,9 @@ def check_reply(text: str, messages: list[dict]) -> str | None:
     results = [m["content"] for m in messages if m.get("role") == "tool"]
     asking = ASKING_TO_CONFIRM.search(text)
     if CLAIM_BOOKED.search(text) and not asking and not any(r.startswith("Booked.") for r in results):
+        if patient_said_yes(messages):  # the patient already agreed: the fix is an ACTION, not more words
+            return ("CORRECTION: the patient already said yes, but you have NOT booked yet. Do not ask again. "
+                    "Call book_appointment now with the doctor, date, time, name and phone, then send_sms.")
         return ("CORRECTION: you told the patient the appointment is booked, but book_appointment has not "
                 "succeeded. Do not say it is booked. Tell the patient what is still needed.")
     if CLAIM_SMS.search(text) and not any(r.startswith("SMS sent") for r in results):
@@ -114,6 +122,16 @@ def clean_reply(text: str) -> str:
     if cleaned != text.strip() and not re.search(r"\bname\b", cleaned, re.I):
         cleaned += " May I have your full name and phone number?"
     return cleaned
+
+
+# If the reply is STILL wrong after one correction, the patient hears this instead of a false claim.
+SAFE_REPLY = "Sorry, I made a mistake. Nothing has been booked or sent yet. Shall I book it for you now?"
+
+
+def force_tool(tools: list[dict], ending: str) -> dict:
+    """tool_choice that FORCES the model to call this tool next (vLLM fills the arguments)."""
+    name = next(t["function"]["name"] for t in tools if t["function"]["name"].endswith(ending))
+    return {"type": "function", "function": {"name": name}}
 
 
 USAGE = {"input": 0, "output": 0, "llm_calls": 0, "llm_secs": 0.0}  # evals read this
@@ -137,15 +155,17 @@ def mcp_to_llm_tool(t) -> dict:
             "function": {"name": t.name, "description": t.description or "", "parameters": t.input_schema}}
 
 
-def stream_llm(messages: list[dict], tools: list[dict], live: bool) -> tuple[str, list[dict]]:
+def stream_llm(messages: list[dict], tools: list[dict], live: bool,
+               tool_choice: dict | None = None) -> tuple[str, list[dict]]:
     """Call the LLM with stream=True. Text arrives word by word; tool calls arrive in PIECES
     (name first, then the JSON arguments a few characters at a time), so we glue them back together."""
     t0 = time.perf_counter()
     first = None
     text = ""
     pieces: dict[int, dict] = {}  # tool call index -> {"id", "name", "arguments"}
+    extra = {"tool_choice": tool_choice} if tool_choice else {}  # forced tool call (see run_turn)
     stream = llm.chat.completions.create(model=MODEL, messages=messages, tools=tools, stream=True,
-                                         stream_options={"include_usage": True})
+                                         stream_options={"include_usage": True}, **extra)
     for chunk in stream:
         if chunk.usage:  # last chunk carries token counts
             USAGE["input"] += chunk.usage.prompt_tokens
@@ -180,8 +200,16 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
     """One patient turn. If `calls` is given, every tool call is recorded there (evals use this).
     live=True prints the reply word by word (interactive chat)."""
     corrections = 0
+    forced = None  # set when words were not enough and we must FORCE an action
     for _ in range(MAX_STEPS):
-        text, tool_calls = stream_llm(messages, tools, live)
+        try:
+            text, tool_calls = stream_llm(messages, tools, live, forced)
+        except Exception:
+            if not forced:
+                raise
+            print("   (forced tool call not supported by this server, trying without it)")
+            text, tool_calls = stream_llm(messages, tools, live)
+        forced = None
         assistant = {"role": "assistant", "content": text}
         if tool_calls:
             assistant["tool_calls"] = [{"id": c["id"], "type": "function",
@@ -190,12 +218,18 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
         messages.append(assistant)
 
         if not tool_calls:  # plain answer -> check it, then done
-            fix = check_reply(text, messages) if corrections < 1 else None
-            if fix:
+            fix = check_reply(text, messages)
+            if fix and corrections < 1:
                 corrections += 1
                 print(f"   🛑 reply guardrail: {fix[:70]}...")
                 messages.append({"role": "system", "content": fix})
+                if "already said yes" in fix:  # words did not work before: force the booking call
+                    forced = force_tool(tools, "book_appointment")
                 continue  # let the model try again
+            if fix:  # still wrong after the correction: never tell the patient something false
+                print("   🛑 reply guardrail: still wrong, using SAFE_REPLY")
+                messages[-1]["content"] = SAFE_REPLY
+                return SAFE_REPLY
             return clean_reply(text)
 
         seen = set()  # guardrail: never run the exact same call twice in one step
@@ -216,7 +250,7 @@ async def run_turn(hub: Client, tools: list[dict], messages: list[dict], calls: 
                 print(f"   🛑 {name} blocked by guardrail")
             else:
                 seen.add(key)
-                print(f"   🔧 {name}({args})")
+                print(f"   �� {name}({args})")
                 result = await hub.call_tool(name, args)
                 is_error = result.is_error
                 result_text = ("ERROR: " if is_error else "") + " ".join(

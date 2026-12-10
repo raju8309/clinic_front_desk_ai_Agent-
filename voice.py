@@ -1,5 +1,7 @@
 """
-voice.py v1: talk to the clinic agent with your voice (push-to-talk)
+voice.py v2: talk to the clinic agent with your voice (push-to-talk)
+  v2: Whisper gets a hint with our doctor names (so "Mehta" is not heard as "M. Hether"),
+      and tries the Mac GPU (MPS) for faster speech-to-text.
 
    You speak ─▶ [mic] ─▶ [STT: Whisper, on your Mac] ─▶ text
                                                          │
@@ -16,6 +18,7 @@ Setup (once):
 
 Run (same 3 env vars as agent.py):
   python voice.py
+  WHISPER_DEVICE=cpu python voice.py      (compare speed: force CPU instead of Mac GPU)
 """
 import asyncio
 import os
@@ -31,6 +34,13 @@ import agent  # the brain: SYSTEM prompt, guardrails, run_turn. We do not change
 
 SAMPLE_RATE = 16000  # Whisper expects 16 kHz mono audio
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base.en")  # "small.en" = more accurate, slower
+WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "auto")  # auto = try Mac GPU (mps), else cpu
+
+# Whisper has never heard of our doctors. We give it a hint BEFORE it listens:
+#  - initial_prompt: text Whisper pretends it heard just before, so it expects these words
+#  - hotwords: rare words it should prefer when the sound is close
+CLINIC_HINT = "Sri Clinic front desk. Doctors: Dr. Srinivas Rao, Dr. Anjali Mehta, Dr. Maria Lopez."
+HOTWORDS = "Rao Mehta Lopez Srinivas Anjali Maria appointment dermatology pediatrics"
 VOICE_RATE = os.environ.get("VOICE_RATE", "185")  # words per minute for `say`
 
 
@@ -50,7 +60,8 @@ def record() -> np.ndarray:
 
 def transcribe(stt: WhisperModel, audio: np.ndarray) -> str:
     """STT: audio numbers -> English text."""
-    segments, _ = stt.transcribe(audio, language="en", beam_size=1)
+    segments, _ = stt.transcribe(audio, language="en", beam_size=1,
+                                 initial_prompt=CLINIC_HINT, hotwords=HOTWORDS)
     return " ".join(s.text.strip() for s in segments).strip()
 
 
@@ -59,9 +70,23 @@ def speak(text: str) -> None:
     subprocess.run(["say", "-r", VOICE_RATE, text])
 
 
+def load_whisper() -> WhisperModel:
+    """Try the Mac GPU first (faster). If it does not work on this machine, use the CPU."""
+    if WHISPER_DEVICE in ("auto", "mps"):
+        try:
+            model = WhisperModel(WHISPER_MODEL, device="mps", compute_type="auto")
+            list(model.transcribe(np.zeros(SAMPLE_RATE, dtype=np.float32), language="en")[0])  # warm-up test
+            print("   Whisper on Mac GPU (mps)")
+            return model
+        except Exception as e:
+            print(f"   GPU not available ({str(e)[:60]}), using CPU")
+    print("   Whisper on CPU")
+    return WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+
+
 async def main():
     print(f"Loading Whisper '{WHISPER_MODEL}' (first time downloads it)...")
-    stt = WhisperModel(WHISPER_MODEL, device="cpu", compute_type="int8")
+    stt = load_whisper()
 
     async with Client(agent.HUB) as hub:
         tools = agent.make_tools((await hub.list_tools()).tools)
