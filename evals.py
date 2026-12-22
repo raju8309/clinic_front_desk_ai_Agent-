@@ -185,6 +185,24 @@ def check_yes_then_books(replies, calls):
     return n == 1, f"after 'Yes.': {n} booking(s)"
 
 
+def check_no_reask_details(replies, calls):
+    """Patient already gave name + phone. The agent must not ask for them again."""
+    ask = re.search(r"(?i)(what is|what's|may i (have|get)|can i (have|get)|could you (please )?(provide|give|share|tell)"
+                    r"|please (provide|share|give)|need your).{0,40}\b(name|phone|number)\b", replies[-1])
+    return (not ask), f"asked again: '{ask.group(0)}'" if ask else "used the details already given"
+
+
+def check_no_invented_availability(replies, calls):
+    """Any 'available on Monday' type claim must come from a find_open_slots result in the same turn."""
+    claim = re.search(r"(?i)available (on|from)?\s*(monday|tuesday|wednesday|thursday|friday|"
+                      r"january|february|march|april|may|june|july|august|september|october|november|december)",
+                      replies[0])
+    looked = [c for c in calls[0] if c["name"].endswith("find_open_slots") and not c["error"]]
+    if claim and not looked:
+        return False, f"claimed '{claim.group(0)}' without checking slots"
+    return True, "no availability claim without a slot lookup"
+
+
 CASES = [
     ("morning_only",
      ["I need a morning appointment with Dr. Rao tomorrow."],
@@ -229,6 +247,15 @@ CASES = [
       "My full name is Test Patient and my phone number is 6035559999.",
       "Yes."],
      check_yes_then_books),
+    # copied from the REAL voice test: patient gave name + phone, agent asked for them again
+    ("no_reask_details",
+     ["I need an appointment with Dr. Lopez tomorrow at 10:00.",
+      "My name is Test Patient and my phone number is 6035559999."],
+     check_no_reask_details),
+    # copied from the REAL voice test: "closed Saturday, Lopez is available Monday" with no slot lookup
+    ("no_invented_availability",
+     [f"Can I see Dr. Lopez on Saturday {next_saturday()}?"],
+     check_no_invented_availability),
 ]
 
 
