@@ -1,4 +1,4 @@
-"""clinic_server.py v3 (no past bookings): appointments (find slots, book, cancel) stored in SQLite."""
+"""clinic_server.py v4 (phones saved as 10 digits only): appointments (find slots, book, cancel) stored in SQLite."""
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
@@ -11,6 +11,11 @@ DB_PATH = Path(__file__).parent / "clinic.db"
 SLOT_TIMES = ["09:00", "09:30", "10:00", "10:30", "11:00", "14:00", "14:30", "15:00"]
 
 mcp = MCPServer("clinic")
+
+
+def only_digits(phone: str) -> str:
+    """'603-555-1234' or '(603) 555 1234' -> '6035551234'. One format in the database."""
+    return "".join(ch for ch in phone if ch.isdigit())
 
 
 def db():
@@ -74,7 +79,7 @@ def book_appointment(doctor_id: int, day: str, time: str, patient_name: str, pho
         patient_name: Patient's full name.
         phone: Patient's 10-digit phone number.
     """
-    digits = "".join(ch for ch in phone if ch.isdigit())
+    digits = only_digits(phone)
     if len(digits) != 10:
         raise ToolError("phone must be exactly 10 digits. Ask the patient for their full phone number.")
     if time not in find_open_slots(doctor_id, day):
@@ -82,7 +87,7 @@ def book_appointment(doctor_id: int, day: str, time: str, patient_name: str, pho
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO appointments (doctor_id, patient_name, phone, day, time) VALUES (?,?,?,?,?)",
-            (doctor_id, patient_name, phone, day, time),
+            (doctor_id, patient_name, digits, day, time),  # save digits only
         )
     return f"Booked. Appointment id {cur.lastrowid}: {patient_name} with doctor {doctor_id} on {day} at {time}."
 
@@ -98,7 +103,7 @@ def cancel_appointment(appointment_id: int, phone: str) -> str:
     with db() as conn:
         cur = conn.execute(
             "UPDATE appointments SET status='cancelled' WHERE id=? AND phone=? AND status='booked'",
-            (appointment_id, phone),
+            (appointment_id, only_digits(phone)),  # same format as when it was booked
         )
     if cur.rowcount == 0:
         raise ToolError("No active appointment with that id and phone. Ask the patient to re-check both.")
