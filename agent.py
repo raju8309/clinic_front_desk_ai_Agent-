@@ -1,5 +1,5 @@
 """
-agent.py v6 (auto SMS + forced tools + stop blocked loops): our OWN AI agent (no Claude Desktop)
+agent.py v7 (calendar in prompt + never pick a time for the patient): our OWN AI agent (no Claude Desktop)
    Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
                                │
                                └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
@@ -38,13 +38,16 @@ MAX_STEPS = 8  # safety: stop if the model loops forever
 HUB = StdioServerParameters(command=sys.executable, args=[str(Path(__file__).parent / "hub.py")])
 
 today = date.today()
+CALENDAR = ", ".join(f"{d:%A} {d.isoformat()}" for d in (today + timedelta(days=i) for i in range(8)))
 SYSTEM = f"""You are the front-desk assistant of Sri Clinic. Always reply in English.
 Today is {today.isoformat()} ({today:%A}); tomorrow is {(today + timedelta(days=1)).isoformat()}.
+Calendar (use these weekday names, never work them out yourself): {CALENDAR}.
 Doctors: 1 = Dr. Srinivas Rao (General Medicine), 2 = Dr. Anjali Mehta (Pediatrics), 3 = Dr. Maria Lopez (Dermatology).
 Morning = before 12:00. Afternoon = 12:00 or later.
 Rules:
 1. Always check open slots before booking. Only offer slots that match what the patient asked for.
 2. Before booking, read back doctor, date, time, name and phone, and wait for the patient to say yes.
+   If you offered several times, wait for the patient to choose one. Never pick a time for the patient.
 3. Call book_appointment only ONCE per appointment.
 4. After book_appointment succeeds, the system sends the confirmation SMS automatically.
    Do not call send_sms for a booking. Just tell the patient the booking is done and a text is on its way.
