@@ -1,5 +1,6 @@
 """
-voice.py v5: talk to the clinic agent with your voice (push-to-talk)
+voice.py v6: talk to the clinic agent with your voice (push-to-talk)
+  v6: "Ready" only after the model is warm, so the first question never waits ~90s.
   v5: less silence. (1) warm-up: a tiny request wakes the GPU worker while Whisper loads,
       so the first question does not wait ~100s. (2) filler: if the agent needs more than
       FILLER_AFTER seconds, the patient hears "One moment, let me check." right away.
@@ -89,6 +90,9 @@ def speak(text: str) -> None:
     subprocess.run(["say", "-r", VOICE_RATE, spoken])
 
 
+WARM = threading.Event()  # set when the GPU worker answered the warm-up request
+
+
 def warm_up() -> None:
     """Wake the serverless GPU worker in the background (1-token request). Cold start is ~100s."""
     def run():
@@ -96,9 +100,10 @@ def warm_up() -> None:
         try:
             agent.llm.chat.completions.create(model=agent.MODEL, max_tokens=1,
                                               messages=[{"role": "user", "content": "hi"}])
-            print(f"\n   🔥 model warm ({time.perf_counter() - t:.0f}s)")
+            print(f"   🔥 model warm ({time.perf_counter() - t:.0f}s)")
         except Exception as e:
-            print(f"\n   warm-up failed: {str(e)[:80]}")
+            print(f"   warm-up failed: {str(e)[:80]}")
+        WARM.set()  # also on failure, so we never wait forever
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -125,6 +130,9 @@ async def main():
     async with Client(agent.HUB) as hub:
         tools = agent.make_tools((await hub.list_tools()).tools)
         messages = agent.new_conversation()
+        if not WARM.is_set():
+            print("   waiting for the GPU worker to wake up (cold start, about 90s)...")
+            await asyncio.to_thread(WARM.wait)
         print(f"Ready. Model: {agent.MODEL}. Press Enter to talk, q + Enter to quit.\n")
 
         while True:
