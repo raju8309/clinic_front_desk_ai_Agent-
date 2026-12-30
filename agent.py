@@ -1,5 +1,5 @@
 """
-agent.py v8 (code check: never claim a time is open unless find_open_slots returned it): our OWN AI agent (no Claude Desktop)
+agent.py v9 (code check: never claim a time is open unless find_open_slots returned it): our OWN AI agent (no Claude Desktop)
    Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
                                │
                                └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
@@ -104,7 +104,10 @@ FORM_LINE = re.compile(r"(?im)^[ \t*-]*[a-z][a-z ]{1,25}:[ \t]*(\[[^\]\n]*\]?)?[
 
 
 TIME_WORD = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])", re.I)
-OPEN_WORD = re.compile(r"\b(open|available|free)\b", re.I)
+# sentences that OFFER or CONFIRM a time: it must be a time find_open_slots returned
+OPEN_WORD = re.compile(r"\b(open|opening|openings|available|availability|free|read that back|to confirm|has|have)\b", re.I)
+# sentences that say a time is NOT possible are fine ("12:00 is not available")
+NOT_WORD = re.compile(r"\b(not|no|isn't|unavailable|taken|booked|closed)\b", re.I)
 
 
 def to_hhmm(hour: str, minute: str | None, ampm: str | None) -> str | None:
@@ -127,8 +130,8 @@ def invented_times(text: str, messages: list[dict]) -> list[str]:
         if m.get("role") == "tool" and isinstance(c, str) and not c.startswith(("Booked.", "ERROR", "BLOCKED")):
             seen.update(re.findall(r"\b\d{2}:\d{2}\b", c))
     bad = []
-    for sentence in re.split(r"(?<=[.!?])\s+", text):
-        if OPEN_WORD.search(sentence):
+    for sentence in re.split(r"(?<=[.!?])\s+", text.replace("Dr.", "Dr")):
+        if OPEN_WORD.search(sentence) and not NOT_WORD.search(sentence):
             for match in TIME_WORD.finditer(sentence):
                 t = to_hhmm(*match.groups())
                 if t and t not in seen:
