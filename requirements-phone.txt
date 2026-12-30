@@ -1,0 +1,3 @@
+pipecat-ai[websocket,webrtc,cartesia,deepgram,silero,runner]==1.19.0
+mcp>=2.3
+openai

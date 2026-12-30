@@ -1,0 +1,8 @@
+.venv*
+.env
+*.db
+*.log
+data/
+__pycache__/
+.git/
+outbox.txt

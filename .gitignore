@@ -15,3 +15,5 @@ hub_audit.log
 
 # Mac
 .DS_Storedata/
+.venv*
+data/
