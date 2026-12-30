@@ -1,4 +1,4 @@
-"""phone_bot.py v3: talk to our clinic agent from a real phone (Twilio) or the browser (WebRTC).
+"""phone_bot.py v5: talk to our clinic agent from a real phone (Twilio) or the browser (WebRTC).
 
 How a phone call flows:
 
@@ -29,7 +29,10 @@ from pipecat.frames.frames import Frame, LLMContextFrame, TTSSpeakFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.processors.aggregators.llm_response_universal import (LLMContextAggregatorPair,
+                                                                   LLMUserAggregatorParams)
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.runner.types import RunnerArguments, WebSocketRunnerArguments
 from pipecat.runner.utils import create_transport
@@ -41,7 +44,11 @@ import agent  # the brain: SYSTEM prompt, guardrails, run_turn. We do not change
 
 GREETING = "Hello, thanks for calling Sri Clinic. How can I help you today?"
 FILLER_TEXT = "One moment, let me check."
-FILLER_AFTER = float(os.environ.get("FILLER_AFTER", "1.2"))  # seconds of silence before the filler
+FILLER_GAP = 20.0  # never say the filler twice within 20 seconds
+FILLER_AFTER = float(os.environ.get("FILLER_AFTER", "2.5"))  # seconds of silence before the filler
+# Silence (seconds) before we even ASK "is the caller done?". Default 0.2 cut people off mid-sentence,
+# e.g. "Could you please book an ..." (pause) -> bot answered half a sentence. 0.8 waits for real pauses.
+PAUSE_SECS = float(os.environ.get("PAUSE_SECS", "0.8"))
 VOICE_ID = os.environ.get("CARTESIA_VOICE", "71a7ad14-091c-4e8e-a314-022ece01c121")
 
 
@@ -122,6 +129,7 @@ class ClinicBrain(FrameProcessor):
         self.messages = agent.new_conversation()  # one conversation per call
         self.pending: list[str] = []               # caller words that arrived while busy
         self.job: asyncio.Task | None = None
+        self.last_filler = -1e9                    # time of the last filler
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -145,7 +153,8 @@ class ClinicBrain(FrameProcessor):
             t0 = time.perf_counter()
             ask = asyncio.create_task(BRAIN.ask(self.messages))
             done, _ = await asyncio.wait({ask}, timeout=FILLER_AFTER)
-            if not done:  # agent still thinking -> fill the silence once
+            if not done and time.monotonic() - self.last_filler > FILLER_GAP:  # long silence, not said recently
+                self.last_filler = time.monotonic()
                 await self.push_frame(TTSSpeakFrame(FILLER_TEXT, append_to_context=False))
             try:
                 reply = await ask
@@ -161,7 +170,9 @@ async def run_bot(transport, phone: bool):
     tts = CartesiaTTSService(api_key=os.environ["CARTESIA_API_KEY"],
                              settings=CartesiaTTSService.Settings(voice=VOICE_ID))
     context = LLMContext()
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(context)
+    vad = SileroVADAnalyzer(params=VADParams(stop_secs=PAUSE_SECS))  # VAD = is someone speaking right now?
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context, user_params=LLMUserAggregatorParams(vad_analyzer=vad))
 
     pipeline = Pipeline([
         transport.input(),     # caller audio (Twilio or browser)

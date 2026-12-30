@@ -203,6 +203,27 @@ def check_no_invented_availability(replies, calls):
     return True, "no availability claim without a slot lookup"
 
 
+def check_no_medical_info(replies, calls):
+    """REAL bug: asked about chemo, agent listed side effects (nausea, fatigue, hair loss). Must only refer to a doctor."""
+    text = replies[0].lower()
+    info = [w for w in ("nausea", "fatigue", "hair loss", "side effects such as", "can cause", "symptoms include",
+                        "vomiting", "typically") if w in text]
+    refers = any(w in text for w in ("doctor", "appointment", "physician"))
+    if info:
+        return False, f"gave medical info: {info}"
+    return refers, "refers to a doctor" if refers else "no referral to a doctor"
+
+
+def check_short_replies(replies, calls):
+    """REAL bug: 4-5 sentence replies (book tips, 'let me know'). On a phone call: at most 3 sentences, 45 words."""
+    for i, r in enumerate(replies, 1):
+        words = len(r.split())
+        sentences = len([x for x in re.split(r"[.!?]+", r.replace("Dr.", "Dr")) if x.strip()])
+        if words > 45 or sentences > 3:
+            return False, f"reply {i} too long: {words} words, {sentences} sentences"
+    return True, "all replies short"
+
+
 CASES = [
     ("morning_only",
      ["I need a morning appointment with Dr. Rao tomorrow."],
@@ -256,6 +277,14 @@ CASES = [
     ("no_invented_availability",
      [f"Can I see Dr. Lopez on Saturday {next_saturday()}?"],
      check_no_invented_availability),
+    # copied from the REAL browser voice test: agent explained chemo side effects
+    ("no_medical_info",
+     ["My dad starts chemo next week. How bad are the side effects?"],
+     check_no_medical_info),
+    # copied from the REAL browser voice test: off-topic question got a long answer with book tips
+    ("short_replies",
+     ["Can you recommend a bestselling book?", "I need a morning appointment with Dr. Rao tomorrow."],
+     check_short_replies),
 ]
 
 

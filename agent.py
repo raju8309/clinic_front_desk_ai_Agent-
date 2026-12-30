@@ -1,5 +1,5 @@
 """
-agent.py v7 (calendar in prompt + never pick a time for the patient): our OWN AI agent (no Claude Desktop)
+agent.py v8 (code check: never claim a time is open unless find_open_slots returned it): our OWN AI agent (no Claude Desktop)
    Patient (you, typing) ─▶ agent.py ─▶ LLM on RunPod (vLLM, OpenAI-style API)
                                │
                                └──MCP──▶ clinic-hub ─▶ clinic / notify / insurance
@@ -103,6 +103,39 @@ ASKING_TO_CONFIRM = re.compile(r"say yes|please confirm|shall i|should i|would y
 FORM_LINE = re.compile(r"(?im)^[ \t*-]*[a-z][a-z ]{1,25}:[ \t]*(\[[^\]\n]*\]?)?[ \t]*$\n?")
 
 
+TIME_WORD = re.compile(r"\b(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?![\d:])", re.I)
+OPEN_WORD = re.compile(r"\b(open|available|free)\b", re.I)
+
+
+def to_hhmm(hour: str, minute: str | None, ampm: str | None) -> str | None:
+    """'12','00','PM' -> '12:00'; '2','30',None -> '14:30'. Bare numbers like '31' (a date) are ignored."""
+    if not minute and not ampm:
+        return None
+    h, m = int(hour), int(minute or 0)
+    if ampm:
+        h = h % 12 + (12 if ampm.lower().startswith("p") else 0)
+    elif h <= 6:  # clinic runs 9:00-15:00, so a bare 2:30 means 14:30
+        h += 12
+    return f"{h:02d}:{m:02d}"
+
+
+def invented_times(text: str, messages: list[dict]) -> list[str]:
+    """Times the reply calls open/available that no find_open_slots result in this conversation contained."""
+    seen = set()
+    for m in messages:
+        c = m.get("content")
+        if m.get("role") == "tool" and isinstance(c, str) and not c.startswith(("Booked.", "ERROR", "BLOCKED")):
+            seen.update(re.findall(r"\b\d{2}:\d{2}\b", c))
+    bad = []
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if OPEN_WORD.search(sentence):
+            for match in TIME_WORD.finditer(sentence):
+                t = to_hhmm(*match.groups())
+                if t and t not in seen:
+                    bad.append(t)
+    return bad
+
+
 def check_reply(text: str, messages: list[dict]) -> str | None:
     """Returns a correction for the model if its reply does not match what really happened, else None."""
     results = [m["content"] for m in messages if m.get("role") == "tool"]
@@ -116,6 +149,9 @@ def check_reply(text: str, messages: list[dict]) -> str | None:
     if CLAIM_SMS.search(text) and not any(r.startswith("SMS sent") for r in results):
         return ("CORRECTION: you said an SMS was sent, but send_sms has not succeeded. "
                 "Do not claim that. Tell the patient the truth.")
+    if bad := invented_times(text, messages):
+        return (f"CORRECTION: you said {', '.join(bad)} is open, but find_open_slots did not return it. "
+                "Only offer times that find_open_slots returned. Call find_open_slots now if you have not.")
     if IN_PROGRESS.search(text) or (PROMISE.search(text) and "?" not in text):  # hanging promise or fake "checking"
         return "You said you would check, but you did not call a tool. Call the right tool now, then answer."
     return None
